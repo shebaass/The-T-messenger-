@@ -1,0 +1,6 @@
+{
+  "name": "Yodel Messenger",
+  "description": "A classic-inspired real-time messenger featuring chat rooms, custom emoticons, status messages, WebRTC voice chat, and file sharing.",
+  "requestFramePermissions": ["microphone", "camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
