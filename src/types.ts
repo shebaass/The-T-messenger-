@@ -81,6 +81,8 @@ export interface VoiceParticipant {
   avatar: string;
   muted: boolean;
   deafened: boolean;
+  videoEnabled?: boolean;
+  screenSharing?: boolean;
 }
 
 export interface VoiceRoomState {
@@ -93,6 +95,7 @@ export interface IncomingCallEvent {
   fromUserName: string;
   fromUserAvatar: string;
   channelId: string;
+  callMode?: 'audio' | 'video';
 }
 
 export interface TypingUser {

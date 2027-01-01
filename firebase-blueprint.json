@@ -1,0 +1,134 @@
+{
+  "entities": {
+    "UserProfileDoc": {
+      "title": "UserProfileDoc",
+      "description": "Saved messenger profile settings for a signed-in Google user (no email/PII stored here).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the profile owner."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "description": "Chosen messenger screen name."
+        },
+        "avatar": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 350000,
+          "description": "Profile avatar URL (bundled icon path, Google photo URL, or compact base64 data URI)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["available", "busy", "away", "invisible"],
+          "description": "Preferred presence status."
+        },
+        "statusMessage": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional custom status message."
+        },
+        "color": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Hex color for sender name display."
+        },
+        "grindr": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional self-declared Grindr handle or URL."
+        },
+        "yahoo": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional self-declared Yahoo ID or email."
+        },
+        "hotmail": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional self-declared Hotmail or Outlook email."
+        },
+        "youtube": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional self-declared YouTube handle or URL."
+        },
+        "rememberMe": {
+          "type": "boolean",
+          "description": "Whether the user opted to persist login across browser restarts."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["uid", "name", "avatar", "status", "statusMessage", "color", "rememberMe", "createdAt", "updatedAt"]
+    },
+    "UserAccountPrivateDoc": {
+      "title": "UserAccountPrivateDoc",
+      "description": "Private Google account metadata isolated from messenger profiles.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the account owner."
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Verified Google account email address."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Google account display name."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Google account photo URL."
+        },
+        "rememberMe": {
+          "type": "boolean",
+          "description": "Persisted Remember me preference."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the private account record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the private account record was last updated."
+        }
+      },
+      "required": ["uid", "email", "rememberMe", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfileDoc" },
+      "description": "Owner-scoped saved messenger profile settings synced across sessions and devices."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserAccountPrivateDoc" },
+      "description": "Owner-only isolated Google account PII record (docId = 'account')."
+    }
+  }
+}

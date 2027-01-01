@@ -29,11 +29,13 @@ import {
   Sparkles,
   Tv,
   Users,
+  Video,
   Volume2,
   VolumeX,
   X,
   Zap,
 } from 'lucide-react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   formatFileSize,
   formatTime,
@@ -77,6 +79,13 @@ import {
 } from './components/LinkedProfilesModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { VideoConferenceView } from './components/VideoConferenceView';
+import {
+  auth,
+  loadSavedUserProfile,
+  signOutGoogle,
+  updateSavedUserProfile,
+} from './firebase';
 import {
   appendCachedMessage,
   loadAllCachedMessages,
@@ -106,6 +115,9 @@ export default function App() {
   });
 
   const [ageVerified, setAgeVerified] = useState<boolean>(() => isAgeVerified());
+  const [authChecking, setAuthChecking] = useState<boolean>(true);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [pendingGoogleUser, setPendingGoogleUser] = useState<User | null>(null);
 
   const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'offline'>('offline');
   const [rooms, setRooms] = useState<ChatRoom[]>([]);
@@ -127,7 +139,9 @@ export default function App() {
   const [dmPeers, setDmPeers] = useState<Record<string, UserProfile>>({});
 
   // Workspace view & cross-view state
-  const [activeView, setActiveView] = useState<'chat' | 'gallery' | 'studio' | 'gps' | 'youtube'>('chat');
+  const [activeView, setActiveView] = useState<
+    'chat' | 'gallery' | 'studio' | 'gps' | 'youtube' | 'video'
+  >('chat');
   const [studioSourcePhoto, setStudioSourcePhoto] = useState<GalleryPhoto | null>(null);
   const [gpsFocusUserId, setGpsFocusUserId] = useState<string | null>(null);
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
@@ -191,6 +205,53 @@ export default function App() {
     const onQuotaExceeded = () => setMapsQuotaExceeded(true);
     window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
     return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
+
+  // Restore saved Google profile when Remember Me (or current session) is active
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!active) return;
+      setFirebaseUser(user);
+      if (!user) {
+        setPendingGoogleUser(null);
+        setAuthChecking(false);
+        return;
+      }
+
+      try {
+        const saved = await loadSavedUserProfile(user.uid);
+        if (!active) return;
+        if (saved) {
+          const fullProfile: UserProfile = {
+            id: saved.id,
+            name: saved.name,
+            avatar: saved.avatar,
+            status: saved.status,
+            statusMessage: saved.statusMessage,
+            color: saved.color,
+            linkedProfiles: saved.linkedProfiles,
+            activeRoomId: getInitialRoomFromUrl(),
+          };
+          setPendingGoogleUser(null);
+          setSelf(fullProfile);
+          setStatusDraft(fullProfile.statusMessage);
+          sessionStorage.setItem('yodel_profile', JSON.stringify(fullProfile));
+        } else {
+          setPendingGoogleUser(user);
+        }
+      } catch (err) {
+        console.error('Failed to load Google profile:', err);
+        setPendingGoogleUser(user);
+      } finally {
+        if (active) setAuthChecking(false);
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
   const showToast = useCallback((text: string) => {
@@ -434,6 +495,7 @@ export default function App() {
             fromUserName: String(msg.fromUserName || 'Someone'),
             fromUserAvatar: String(msg.fromUserAvatar || ''),
             channelId: String(msg.channelId || ''),
+            callMode: msg.callMode === 'video' ? 'video' : 'audio',
           });
           if (soundEnabledRef.current) playBuzzSound();
           return;
@@ -561,13 +623,26 @@ export default function App() {
     setStatusDraft(fullProfile.statusMessage);
   };
 
-  const handleSignOut = () => {
+  const handleGoogleProfileReady = (
+    profile: Omit<UserProfile, 'activeRoomId'>,
+    rememberMe: boolean
+  ) => {
+    setPendingGoogleUser(null);
+    handleSignIn(profile);
+    showToast(rememberMe ? 'Signed in — remembered on this device' : 'Signed in for this session');
+  };
+
+  const handleSignOut = async () => {
     voice.leaveVoice();
     wsRef.current?.close();
     sessionStorage.removeItem('yodel_profile');
     setSelf(null);
+    setPendingGoogleUser(null);
     setOnlineUsers([]);
     setUnreadCounts({});
+    if (firebaseUser) {
+      await signOutGoogle().catch(() => {});
+    }
   };
 
   const updateProfile = useCallback(
@@ -583,8 +658,13 @@ export default function App() {
         return next;
       });
       sendWs({ type: 'user:update', ...patch });
+      if (firebaseUser && auth.currentUser) {
+        updateSavedUserProfile(firebaseUser.uid, patch).catch((err) => {
+          console.error('Could not sync profile update to Firestore:', err);
+        });
+      }
     },
-    [sendWs]
+    [firebaseUser, sendWs]
   );
 
   const joinRoom = (roomId: string) => {
@@ -824,14 +904,29 @@ export default function App() {
     if (voice.activeChannelId === activeChannelId) {
       voice.leaveVoice();
     } else {
-      const ok = await voice.joinVoice(activeChannelId);
+      const ok = await voice.joinVoice(activeChannelId, { video: false });
       if (ok && isDm && activeDmPeer) {
         sendWs({
           type: 'voice:invite',
           targetUserId: activeDmPeer.id,
           channelId: activeChannelId,
+          callMode: 'audio',
         });
       }
+    }
+  };
+
+  const handleStartVideoCall = async (audioOnly = false) => {
+    setActiveView('video');
+    if (voice.activeChannelId === activeChannelId) return;
+    const ok = await voice.joinVoice(activeChannelId, { video: !audioOnly });
+    if (ok && isDm && activeDmPeer) {
+      sendWs({
+        type: 'voice:invite',
+        targetUserId: activeDmPeer.id,
+        channelId: activeChannelId,
+        callMode: audioOnly ? 'audio' : 'video',
+      });
     }
   };
 
@@ -851,13 +946,17 @@ export default function App() {
     return <AgeGateModal onConfirm={() => setAgeVerified(true)} />;
   }
 
-  // Sign-in gate
+  // Sign-in gate (Google Profiles + Remember Me, with optional guest fallback)
   if (!self) {
     const requested = getInitialRoomFromUrl();
     return (
       <SignInModal
         initialRoomName={requested !== 'general' ? `#${requested}` : undefined}
-        onSignIn={handleSignIn}
+        pendingGoogleUser={pendingGoogleUser}
+        authChecking={authChecking}
+        onGoogleProfileReady={handleGoogleProfileReady}
+        onSignInGuest={handleSignIn}
+        onClearPendingGoogle={() => setPendingGoogleUser(null)}
       />
     );
   }
@@ -1015,13 +1114,14 @@ export default function App() {
           </div>
         </div>
 
-        {/* Workspace Navigation: Chat / Gallery / Studio / GPS / YouTube */}
+        {/* Workspace Navigation: Chat / Video / Gallery / Studio / GPS / YouTube */}
         <div className="px-3 pt-2.5 pb-1 shrink-0">
-          <div className="grid grid-cols-5 gap-1 p-1 bg-[#0E0F12] border border-[#25272E] rounded-lg">
+          <div className="grid grid-cols-6 gap-0.5 p-1 bg-[#0E0F12] border border-[#25272E] rounded-lg">
             {([
               { id: 'chat', label: 'Chat', icon: MessageSquare },
-              { id: 'gallery', label: 'Gallery', icon: ImageIcon },
-              { id: 'studio', label: 'Studio', icon: SlidersHorizontal },
+              { id: 'video', label: 'Call', icon: Video },
+              { id: 'gallery', label: 'Pics', icon: ImageIcon },
+              { id: 'studio', label: 'Edit', icon: SlidersHorizontal },
               { id: 'gps', label: 'GPS', icon: Navigation },
               { id: 'youtube', label: 'YT', icon: Tv },
             ] as const).map((item) => {
@@ -1035,8 +1135,18 @@ export default function App() {
                     setActiveView(item.id);
                     setMobileMenuOpen(false);
                   }}
-                  title={item.id === 'youtube' ? 'YouTube Watch Together' : item.label}
-                  className={`h-11 rounded-md flex flex-col items-center justify-center gap-0.5 text-[9.5px] font-medium transition-colors relative ${
+                  title={
+                    item.id === 'video'
+                      ? 'Video Calls & Conferences'
+                      : item.id === 'youtube'
+                      ? 'YouTube Watch Together'
+                      : item.id === 'gallery'
+                      ? 'Photo Gallery'
+                      : item.id === 'studio'
+                      ? 'Photo Studio'
+                      : item.label
+                  }
+                  className={`h-11 rounded-md flex flex-col items-center justify-center gap-0.5 text-[9px] font-medium transition-colors relative ${
                     active
                       ? 'bg-[#1F222A] text-[#E8C96D] border border-[#C9A44C]/35'
                       : 'text-[#A8A399] hover:text-[#F3EFE6] border border-transparent'
@@ -1044,6 +1154,11 @@ export default function App() {
                 >
                   <Icon className="w-3.5 h-3.5" />
                   <span>{item.label}</span>
+                  {item.id === 'video' && (totalInVoiceHere > 0 || selfInVoiceHere) && (
+                    <span className="absolute top-0.5 right-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-emerald-500 text-[#090A0D] text-[8.5px] font-bold inline-flex items-center justify-center tabular-nums">
+                      {Math.max(totalInVoiceHere, selfInVoiceHere ? 1 : 0)}
+                    </span>
+                  )}
                   {item.id === 'gps' && glimpses.length > 0 && (
                     <span className="absolute top-0.5 right-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-emerald-500 text-[#090A0D] text-[8.5px] font-bold inline-flex items-center justify-center tabular-nums">
                       {glimpses.length}
@@ -1312,6 +1427,33 @@ export default function App() {
           sendWs={sendWs}
           showToast={showToast}
         />
+      ) : activeView === 'video' ? (
+        <VideoConferenceView
+          self={self}
+          channelLabel={activeChannelLabel}
+          isDm={isDm}
+          participants={activeVoiceRoom?.participants || []}
+          localStream={voice.localStream}
+          remoteStreams={voice.remoteStreams}
+          speakingUsers={voice.speakingUsers}
+          muted={voice.muted}
+          deafened={voice.deafened}
+          videoEnabled={voice.videoEnabled}
+          screenSharing={voice.screenSharing}
+          inThisCall={selfInVoiceHere}
+          voiceError={voice.voiceError}
+          onClearError={voice.clearVoiceError}
+          onOpenMenu={() => setMobileMenuOpen(true)}
+          onBackToChat={() => setActiveView('chat')}
+          onJoinVideo={() => void handleStartVideoCall(false)}
+          onJoinAudio={() => void handleStartVideoCall(true)}
+          onToggleMute={voice.toggleMute}
+          onToggleDeafen={voice.toggleDeafen}
+          onToggleVideo={() => void voice.toggleVideo()}
+          onToggleScreenShare={() => void voice.toggleScreenShare()}
+          onLeave={voice.leaveVoice}
+          onCopyInvite={handleCopyInvite}
+        />
       ) : (
       <main
         className="flex-1 min-w-0 flex flex-col bg-[#0E0F12] relative"
@@ -1403,8 +1545,22 @@ export default function App() {
             )}
             <button
               type="button"
+              onClick={() => void handleStartVideoCall(false)}
+              title={isDm ? 'Start video call' : 'Open video conference'}
+              className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                selfInVoiceHere && (voice.videoEnabled || voice.screenSharing)
+                  ? 'bg-[#D4AF37]/20 border-[#D4AF37]/50 text-[#E8C96D]'
+                  : 'bg-[#1A1D24] hover:bg-[#232730] border-[#C9A44C]/30 text-[#E8C96D]'
+              }`}
+            >
+              <Video className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">{isDm ? 'Video' : 'Meet'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleVoiceToggle}
-              className={`h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+              className={`h-8 px-2.5 sm:px-3 inline-flex items-center gap-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
                 selfInVoiceHere
                   ? 'bg-emerald-700 hover:bg-emerald-600 border-emerald-500/40 text-white'
                   : 'bg-[#1A1D24] hover:bg-[#232730] border-[#C9A44C]/30 text-[#E8C96D]'
@@ -1412,7 +1568,7 @@ export default function App() {
             >
               {selfInVoiceHere ? <PhoneOff className="w-3.5 h-3.5" /> : <PhoneCall className="w-3.5 h-3.5" />}
               <span className="hidden sm:inline">
-                {selfInVoiceHere ? 'Leave Voice' : isDm ? 'Voice Call' : 'Voice Chat'}
+                {selfInVoiceHere ? 'Leave' : isDm ? 'Voice' : 'Voice'}
               </span>
               {totalInVoiceHere > 0 && !selfInVoiceHere && (
                 <span className="tabular-nums text-emerald-400 font-semibold">{totalInVoiceHere}</span>
@@ -1465,14 +1621,15 @@ export default function App() {
           </div>
         )}
 
-        {/* Incoming DM Voice Call Banner */}
+        {/* Incoming DM Voice / Video Call Banner */}
         {incomingCall && (
           <div className="px-4 py-2.5 bg-[#1B1811] border-b border-[#D4AF37]/45 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <Avatar src={incomingCall.fromUserAvatar} name={incomingCall.fromUserName} size={32} />
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-[#F3EFE6] truncate">
-                  {incomingCall.fromUserName} is calling you on voice
+                  {incomingCall.fromUserName} is calling you on{' '}
+                  {incomingCall.callMode === 'video' ? 'video' : 'voice'}
                 </div>
               </div>
             </div>
@@ -1484,16 +1641,22 @@ export default function App() {
                   setIncomingCall(null);
                   setActiveChannelId(call.channelId);
                   sendWs({ type: 'dm:open', channelId: call.channelId });
-                  await voice.joinVoice(call.channelId);
+                  if (call.callMode === 'video') {
+                    setActiveView('video');
+                    await voice.joinVoice(call.channelId, { video: true });
+                  } else {
+                    await voice.joinVoice(call.channelId, { video: false });
+                  }
                 }}
-                className="h-7 px-3 bg-[#D4AF37] hover:bg-[#E0BE5D] text-[#111216] text-xs font-semibold rounded-md whitespace-nowrap"
+                className="min-h-[34px] px-3 bg-[#D4AF37] hover:bg-[#E0BE5D] text-[#111216] text-xs font-semibold rounded-md whitespace-nowrap inline-flex items-center gap-1"
               >
+                {incomingCall.callMode === 'video' && <Video className="w-3.5 h-3.5" />}
                 Answer
               </button>
               <button
                 type="button"
                 onClick={() => setIncomingCall(null)}
-                className="h-7 px-3 bg-[#1F222A] hover:bg-[#282C36] border border-[#3A3C45] text-[#D6D0C4] text-xs font-medium rounded-md whitespace-nowrap"
+                className="min-h-[34px] px-3 bg-[#1F222A] hover:bg-[#282C36] border border-[#3A3C45] text-[#D6D0C4] text-xs font-medium rounded-md whitespace-nowrap"
               >
                 Decline
               </button>
@@ -1515,12 +1678,12 @@ export default function App() {
           </div>
         )}
 
-        {/* Active Voice Chat Strip */}
+        {/* Active Voice / Video Conference Strip */}
         {(selfInVoiceHere || (activeVoiceRoom && activeVoiceRoom.participants.length > 0)) && (
           <div className="px-4 py-2.5 bg-[#121419] border-b border-[#C9A44C]/22 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
               <span className="text-xs font-semibold text-[#E8C96D] whitespace-nowrap">
-                Voice Channel · {activeVoiceRoom?.participants.length || 0} connected
+                Conference · {activeVoiceRoom?.participants.length || 0} connected
               </span>
               <div className="flex items-center gap-2 flex-wrap">
                 {(activeVoiceRoom?.participants || []).map((vp) => {
@@ -1534,6 +1697,7 @@ export default function App() {
                       <span className="text-xs font-medium text-[#F3EFE6] truncate max-w-[100px]">
                         {vp.name}
                       </span>
+                      {vp.videoEnabled && <Video className="w-3 h-3 text-[#E8C96D]" />}
                       {vp.muted && <MicOff className="w-3 h-3 text-rose-400" />}
                     </div>
                   );
@@ -1542,7 +1706,15 @@ export default function App() {
             </div>
 
             {selfInVoiceHere ? (
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setActiveView('video')}
+                  className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-semibold rounded-md bg-[#D4AF37]/15 hover:bg-[#D4AF37]/25 border border-[#C9A44C]/40 text-[#E8C96D] whitespace-nowrap"
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  Open Video
+                </button>
                 <button
                   type="button"
                   onClick={voice.toggleMute}
@@ -1580,13 +1752,23 @@ export default function App() {
                 </button>
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={handleVoiceToggle}
-                className="h-7 px-3 bg-[#D4AF37] hover:bg-[#E0BE5D] text-[#111216] text-xs font-semibold rounded-md whitespace-nowrap"
-              >
-                Join Voice
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleStartVideoCall(false)}
+                  className="h-7 px-3 inline-flex items-center gap-1 bg-[#D4AF37] hover:bg-[#E0BE5D] text-[#111216] text-xs font-semibold rounded-md whitespace-nowrap"
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  Join Video
+                </button>
+                <button
+                  type="button"
+                  onClick={handleVoiceToggle}
+                  className="h-7 px-2.5 bg-[#1A1D24] hover:bg-[#232730] border border-[#C9A44C]/35 text-[#E8C96D] text-xs font-medium rounded-md whitespace-nowrap"
+                >
+                  Audio
+                </button>
+              </div>
             )}
           </div>
         )}

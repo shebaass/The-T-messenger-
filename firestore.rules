@@ -1,0 +1,140 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOptionalBoundedString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    // Validation blueprint: UserProfileDoc (no email/PII)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'avatar', 'status', 'statusMessage', 'color', 'rememberMe', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'avatar', 'status', 'statusMessage', 'color', 'grindr', 'yahoo', 'hotmail', 'youtube', 'rememberMe', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 32
+        && data.avatar is string && data.avatar.size() >= 1 && data.avatar.size() <= 350000
+        && data.status is string && data.status in ['available', 'busy', 'away', 'invisible']
+        && data.statusMessage is string && data.statusMessage.size() <= 120
+        && data.color is string && data.color.size() == 7 && data.color.matches('^#[0-9a-fA-F]{6}$')
+        && isOptionalBoundedString(data, 'grindr', 120)
+        && isOptionalBoundedString(data, 'yahoo', 120)
+        && isOptionalBoundedString(data, 'hotmail', 120)
+        && isOptionalBoundedString(data, 'youtube', 120)
+        && data.rememberMe is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: UserAccountPrivateDoc (isolated PII)
+    function isValidPrivateAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'rememberMe', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'rememberMe', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.email is string && data.email.size() <= 254
+        && isOptionalBoundedString(data, 'displayName', 120)
+        && isOptionalBoundedString(data, 'photoURL', 1000)
+        && data.rememberMe is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Saved messenger profile (strictly owner-scoped; live room presence uses Express/WS)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'avatar',
+          'status',
+          'statusMessage',
+          'color',
+          'grindr',
+          'yahoo',
+          'hotmail',
+          'youtube',
+          'rememberMe',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // Isolated private Google account PII (docId strictly 'account')
+      match /private/{docId} {
+        allow get: if isValidId(userId) && docId == 'account' && isOwner(userId);
+        allow list: if false;
+
+        allow create: if isValidId(userId)
+          && docId == 'account'
+          && isOwner(userId)
+          && isValidPrivateAccount(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId)
+          && docId == 'account'
+          && isOwner(userId)
+          && isValidPrivateAccount(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'email',
+            'displayName',
+            'photoURL',
+            'rememberMe',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId) && docId == 'account' && isOwner(userId);
+      }
+    }
+  }
+}

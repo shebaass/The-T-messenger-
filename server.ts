@@ -225,8 +225,11 @@ interface ClientConn {
 }
 
 const clients = new Map<string, ClientConn>();
-// channelId -> Map<userId, { muted, deafened }>
-const voiceRooms = new Map<string, Map<string, { muted: boolean; deafened: boolean }>>();
+// channelId -> Map<userId, { muted, deafened, videoEnabled, screenSharing }>
+const voiceRooms = new Map<
+  string,
+  Map<string, { muted: boolean; deafened: boolean; videoEnabled: boolean; screenSharing: boolean }>
+>();
 
 interface ActiveGlimpse {
   userId: string;
@@ -374,6 +377,8 @@ function getVoiceSnapshot() {
       avatar: string;
       muted: boolean;
       deafened: boolean;
+      videoEnabled: boolean;
+      screenSharing: boolean;
     }>;
   }> = [];
   for (const [channelId, members] of voiceRooms.entries()) {
@@ -384,6 +389,8 @@ function getVoiceSnapshot() {
       avatar: string;
       muted: boolean;
       deafened: boolean;
+      videoEnabled: boolean;
+      screenSharing: boolean;
     }> = [];
     for (const [userId, vState] of members.entries()) {
       const conn = clients.get(userId);
@@ -394,6 +401,8 @@ function getVoiceSnapshot() {
           avatar: conn.user.avatar,
           muted: vState.muted,
           deafened: vState.deafened,
+          videoEnabled: vState.videoEnabled,
+          screenSharing: vState.screenSharing,
         });
       }
     }
@@ -494,6 +503,9 @@ function sanitizeAvatar(avatar: unknown): string {
   }
   const trimmed = avatar.trim();
   if (trimmed.startsWith('/src/assets/images/')) return trimmed;
+  if (/^https:\/\/[a-z0-9.-]*googleusercontent\.com\//i.test(trimmed) && trimmed.length < 1000) {
+    return trimmed;
+  }
   if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,/i.test(trimmed) && trimmed.length < 350_000) {
     return trimmed;
   }
@@ -1069,7 +1081,7 @@ async function startServer() {
         return;
       }
 
-      // Voice chat WebRTC signaling
+      // Voice & video conference WebRTC signaling
       if (type === 'voice:join') {
         const channelId = safeString(msg.channelId, 160);
         if (!channelId) return;
@@ -1077,9 +1089,14 @@ async function startServer() {
         if (!voiceRooms.has(channelId)) voiceRooms.set(channelId, new Map());
         const roomMembers = voiceRooms.get(channelId)!;
         const existingPeerIds = Array.from(roomMembers.keys());
-        roomMembers.set(userId, { muted: Boolean(msg.muted), deafened: Boolean(msg.deafened) });
+        roomMembers.set(userId, {
+          muted: Boolean(msg.muted),
+          deafened: Boolean(msg.deafened),
+          videoEnabled: Boolean(msg.videoEnabled),
+          screenSharing: Boolean(msg.screenSharing),
+        });
 
-        // Tell the joiner who is already in the voice channel so joiner initiates offers
+        // Tell the joiner who is already in the call/conference so joiner initiates offers
         sendJson(ws, {
           type: 'voice:peers',
           channelId,
@@ -1112,9 +1129,14 @@ async function startServer() {
         const channelId = safeString(msg.channelId, 160);
         const roomMembers = voiceRooms.get(channelId);
         if (roomMembers && roomMembers.has(userId)) {
+          const prev = roomMembers.get(userId)!;
           roomMembers.set(userId, {
-            muted: Boolean(msg.muted),
-            deafened: Boolean(msg.deafened),
+            muted: typeof msg.muted === 'boolean' ? msg.muted : prev.muted,
+            deafened: typeof msg.deafened === 'boolean' ? msg.deafened : prev.deafened,
+            videoEnabled:
+              typeof msg.videoEnabled === 'boolean' ? msg.videoEnabled : prev.videoEnabled,
+            screenSharing:
+              typeof msg.screenSharing === 'boolean' ? msg.screenSharing : prev.screenSharing,
           });
           broadcastVoiceState();
         }
@@ -1138,6 +1160,7 @@ async function startServer() {
       if (type === 'voice:invite') {
         const targetUserId = safeString(msg.targetUserId, 80);
         const channelId = safeString(msg.channelId, 160);
+        const callMode = msg.callMode === 'video' ? 'video' : 'audio';
         const target = clients.get(targetUserId);
         if (!target) return;
         sendJson(target.ws, {
@@ -1146,6 +1169,7 @@ async function startServer() {
           fromUserName: conn.user.name,
           fromUserAvatar: conn.user.avatar,
           channelId,
+          callMode,
         });
         return;
       }
